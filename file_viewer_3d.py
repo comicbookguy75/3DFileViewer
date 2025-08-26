@@ -410,8 +410,14 @@ class FileScanner(threading.Thread):
                                 if not os.path.exists(thumb_path):
                                     render_mesh_to_thumbnail(vertices, faces, thumb_path)
                                 thumbnail_path = thumb_path
-                            verts = vertices if vertices else None
-                            facs = faces if faces else None
+                            # For 3MF files we rely on the embedded or generated
+                            # thumbnail for previews rather than an interactive
+                            # mesh.  Parsing complex 3MF geometry can be slow and
+                            # may result in overly large meshes.  Therefore we
+                            # avoid storing the geometry and leave verts/facs as
+                            # None so that the GUI will display a static image.
+                            verts = None
+                            facs = None
                         except Exception:
                             pass
                     else:
