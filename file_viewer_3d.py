@@ -495,18 +495,33 @@ if TK_AVAILABLE:
             entry = self.entries[idx]
             if entry.thumbnail_path and os.path.exists(entry.thumbnail_path):
                 try:
+                    # Load the thumbnail image.  Use PIL when available for better
+                    # resizing; fall back to Tkinter's PhotoImage otherwise.  When
+                    # retrieving the current widget size, Tk may return very small
+                    # values (e.g. 1) if the widget has not been laid out yet.
+                    # Clamp the size to sensible defaults to ensure the preview
+                    # remains visible rather than shrinking to a 1×1 pixel image.
                     if PIL_AVAILABLE:
                         img = Image.open(entry.thumbnail_path)
-                        label_width = self.image_label.winfo_width() or 400
-                        label_height = self.image_label.winfo_height() or 400
+                        # Ensure widget geometry is updated before querying size
+                        self.image_label.update_idletasks()
+                        label_width = self.image_label.winfo_width()
+                        label_height = self.image_label.winfo_height()
+                        # Use default sizes when the widget reports tiny values
+                        if label_width < 50 or label_height < 50:
+                            label_width = 300
+                            label_height = 300
                         img.thumbnail((label_width, label_height), Image.ANTIALIAS)
                         entry.image = ImageTk.PhotoImage(img)
                     else:
+                        # Tk's PhotoImage will scale the image to the widget size
                         entry.image = tk.PhotoImage(file=entry.thumbnail_path)
                     self.image_label.config(image=entry.image)
                 except Exception:
+                    # If any error occurs while loading the preview, clear the label
                     self.image_label.config(image='')
             else:
+                # Clear the preview image when no thumbnail is available
                 self.image_label.config(image='')
             self.desc_text.configure(state=tk.NORMAL)
             self.desc_text.delete('1.0', tk.END)
