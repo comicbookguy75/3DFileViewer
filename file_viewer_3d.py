@@ -83,9 +83,15 @@ class ModelEntry:
     """Represents a single 3D model entry in the application."""
     path: str                      # Absolute path to the model file
     name: str                      # File name without extension
-    ext: str                       # File extension
+    ext: str                       # File extension (e.g. '.stl')
     description: str               # Extracted description or title
     thumbnail_path: Optional[str]  # Path to generated thumbnail PNG
+    # Geometry for interactive previews.  For formats parsed during scanning
+    # (STL, OBJ and 3MF), vertices and faces are stored so that the GUI can
+    # render an interactive mesh directly in the preview panel.  When parsing
+    # fails or is unavailable, these remain None.
+    vertices: Optional[List[List[float]]] = field(default=None, repr=False)
+    faces: Optional[List[Tuple[int, int, int]]] = field(default=None, repr=False)
     # The `image` attribute stores a Tkinter PhotoImage when available.  When
     # Tkinter is not present, it stores None.  Using `object` avoids
     # referencing tk.PhotoImage when Tk is unavailable.
@@ -344,6 +350,12 @@ class FileScanner(threading.Thread):
                     name = os.path.splitext(fname)[0]
                     description = name
                     thumbnail_path = None
+                    # Default geometry values for this file.  These will be
+                    # updated when parsing succeeds.  Storing None indicates
+                    # that the model could not be parsed for interactive
+                    # preview.
+                    verts: Optional[List[List[float]]] = None
+                    facs: Optional[List[Tuple[int, int, int]]] = None
                     if ext == '.stl':
                         try:
                             vertices, faces = parse_stl(full_path)
@@ -354,6 +366,9 @@ class FileScanner(threading.Thread):
                                 if not os.path.exists(thumb_path):
                                     render_mesh_to_thumbnail(vertices, faces, thumb_path)
                                 thumbnail_path = thumb_path
+                            # store geometry for interactive preview
+                            verts = vertices if vertices else None
+                            facs = faces if faces else None
                         except Exception:
                             pass
                     elif ext == '.obj':
@@ -366,6 +381,8 @@ class FileScanner(threading.Thread):
                                 if not os.path.exists(thumb_path):
                                     render_mesh_to_thumbnail(vertices, faces, thumb_path)
                                 thumbnail_path = thumb_path
+                            verts = vertices if vertices else None
+                            facs = faces if faces else None
                         except Exception:
                             pass
                     elif ext == '.3mf':
@@ -393,14 +410,21 @@ class FileScanner(threading.Thread):
                                 if not os.path.exists(thumb_path):
                                     render_mesh_to_thumbnail(vertices, faces, thumb_path)
                                 thumbnail_path = thumb_path
+                            verts = vertices if vertices else None
+                            facs = faces if faces else None
                         except Exception:
                             pass
+                    else:
+                        verts = None
+                        facs = None
                     entry = ModelEntry(
                         path=full_path,
                         name=name,
                         ext=ext,
                         description=description,
                         thumbnail_path=thumbnail_path,
+                        vertices=verts,
+                        faces=facs,
                     )
                     entries.append(entry)
         if not self._stop_event.is_set():
@@ -440,8 +464,30 @@ if TK_AVAILABLE:
             self.listbox.bind('<<ListboxSelect>>', self.on_select)
             preview_frame = ttk.Frame(main_frame)
             preview_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=10)
+            # Create a label for static image previews.  This widget will be
+            # visible when an embedded thumbnail exists (e.g. in 3MF files) or
+            # when the environment lacks Matplotlib support.
             self.image_label = ttk.Label(preview_frame)
             self.image_label.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+            # If Matplotlib is available, prepare an interactive 3D canvas for
+            # rendering meshes.  The canvas is initially hidden and will be
+            # shown when a model with geometry is selected.
+            if MATPLOTLIB_AVAILABLE:
+                from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+                self.fig = plt.figure(figsize=(4, 4), dpi=100)
+                self.ax = self.fig.add_subplot(111, projection='3d')
+                self.ax.axis('off')
+                self.canvas = FigureCanvasTkAgg(self.fig, master=preview_frame)
+                self.canvas_widget = self.canvas.get_tk_widget()
+                # Hide the canvas initially; it will be packed when needed
+                self.canvas_widget.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+                self.canvas_widget.pack_forget()
+            else:
+                self.fig = None
+                self.ax = None
+                self.canvas = None
+                self.canvas_widget = None
+            # Description text box below the preview
             self.desc_text = tk.Text(preview_frame, height=5, wrap=tk.WORD)
             self.desc_text.pack(side=tk.BOTTOM, fill=tk.X, pady=5)
             self.desc_text.configure(state=tk.DISABLED)
@@ -493,36 +539,76 @@ if TK_AVAILABLE:
             if idx >= len(self.entries):
                 return
             entry = self.entries[idx]
-            if entry.thumbnail_path and os.path.exists(entry.thumbnail_path):
+            # Decide whether to display an interactive 3D preview or a static
+            # thumbnail.  If geometry is available and Matplotlib is present,
+            # render the mesh onto the embedded canvas.  Otherwise show a
+            # pre-rendered or embedded thumbnail when available.
+            show_static = True
+            if MATPLOTLIB_AVAILABLE and entry.vertices and entry.faces:
                 try:
-                    # Load the thumbnail image.  Use PIL when available for better
-                    # resizing; fall back to Tkinter's PhotoImage otherwise.  When
-                    # retrieving the current widget size, Tk may return very small
-                    # values (e.g. 1) if the widget has not been laid out yet.
-                    # Clamp the size to sensible defaults to ensure the preview
-                    # remains visible rather than shrinking to a 1×1 pixel image.
-                    if PIL_AVAILABLE:
-                        img = Image.open(entry.thumbnail_path)
-                        # Ensure widget geometry is updated before querying size
-                        self.image_label.update_idletasks()
-                        label_width = self.image_label.winfo_width()
-                        label_height = self.image_label.winfo_height()
-                        # Use default sizes when the widget reports tiny values
-                        if label_width < 50 or label_height < 50:
-                            label_width = 300
-                            label_height = 300
-                        img.thumbnail((label_width, label_height), Image.ANTIALIAS)
-                        entry.image = ImageTk.PhotoImage(img)
-                    else:
-                        # Tk's PhotoImage will scale the image to the widget size
-                        entry.image = tk.PhotoImage(file=entry.thumbnail_path)
-                    self.image_label.config(image=entry.image)
+                    # Hide the static image label and show the interactive canvas
+                    if self.image_label.winfo_ismapped():
+                        self.image_label.pack_forget()
+                    if self.canvas_widget and not self.canvas_widget.winfo_ismapped():
+                        self.canvas_widget.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+                    self.ax.clear()
+                    # Build face vertices for Poly3DCollection
+                    import numpy as np
+                    verts_arr = np.array(entry.vertices)
+                    face_vertices = []
+                    for f in entry.faces:
+                        try:
+                            face_vertices.append([verts_arr[f[0]], verts_arr[f[1]], verts_arr[f[2]]])
+                        except Exception:
+                            continue
+                    poly = Poly3DCollection(face_vertices, facecolor=(0.6, 0.6, 0.8), edgecolor='k', linewidths=0.05)
+                    self.ax.add_collection3d(poly)
+                    # Compute bounds
+                    x_vals = verts_arr[:, 0]
+                    y_vals = verts_arr[:, 1]
+                    z_vals = verts_arr[:, 2]
+                    max_range = max(x_vals.max() - x_vals.min(), y_vals.max() - y_vals.min(), z_vals.max() - z_vals.min())
+                    mid_x = (x_vals.max() + x_vals.min()) * 0.5
+                    mid_y = (y_vals.max() + y_vals.min()) * 0.5
+                    mid_z = (z_vals.max() + z_vals.min()) * 0.5
+                    self.ax.set_xlim(mid_x - max_range / 2, mid_x + max_range / 2)
+                    self.ax.set_ylim(mid_y - max_range / 2, mid_y + max_range / 2)
+                    self.ax.set_zlim(mid_z - max_range / 2, mid_z + max_range / 2)
+                    self.ax.view_init(elev=20, azim=30)
+                    self.ax.axis('off')
+                    self.canvas.draw()
+                    show_static = False
                 except Exception:
-                    # If any error occurs while loading the preview, clear the label
+                    show_static = True
+            if show_static:
+                # Hide the interactive canvas if it's shown
+                if self.canvas_widget and self.canvas_widget.winfo_ismapped():
+                    self.canvas_widget.pack_forget()
+                # Attempt to display a static thumbnail if one exists
+                if entry.thumbnail_path and os.path.exists(entry.thumbnail_path):
+                    try:
+                        if PIL_AVAILABLE:
+                            img = Image.open(entry.thumbnail_path)
+                            # Update geometry before querying size
+                            self.image_label.update_idletasks()
+                            label_width = self.image_label.winfo_width()
+                            label_height = self.image_label.winfo_height()
+                            if label_width < 50 or label_height < 50:
+                                label_width = 300
+                                label_height = 300
+                            img.thumbnail((label_width, label_height), Image.ANTIALIAS)
+                            entry.image = ImageTk.PhotoImage(img)
+                        else:
+                            entry.image = tk.PhotoImage(file=entry.thumbnail_path)
+                        self.image_label.config(image=entry.image)
+                    except Exception:
+                        self.image_label.config(image='')
+                else:
                     self.image_label.config(image='')
-            else:
-                # Clear the preview image when no thumbnail is available
-                self.image_label.config(image='')
+                # Show the static label
+                if not self.image_label.winfo_ismapped():
+                    self.image_label.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+            # Update the description text
             self.desc_text.configure(state=tk.NORMAL)
             self.desc_text.delete('1.0', tk.END)
             self.desc_text.insert(tk.END, entry.description or '(no description)')
